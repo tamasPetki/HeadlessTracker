@@ -145,4 +145,49 @@ describe("BybitConnector end-to-end parse via mocked fetch", () => {
     const res = await c.fetchHoldings(ctx);
     expect(res.ok).toBe(false);
   });
+
+  // REGRESSION: an expired key (33004) failed every accountType with auth_failed,
+  // but the connector wrapped it as upstream_error — which the orchestrator
+  // treats as transient and papers over with cached data. It must stay auth_failed.
+  test("expired key on every accountType surfaces as auth_failed, not upstream_error", async () => {
+    mockFetch({ retCode: 33004, retMsg: "Your api key has expired.", result: { list: [] } });
+    const c = new BybitConnector();
+    const ctx = {
+      account: { id: "bybit:UNIFIED", connectorId: "bybit", label: "Bybit", createdAt: 0, metadata: {} },
+      credentials: { apiKey: "k", apiSecret: "s", accountType: "UNIFIED", accountTypes: ["FUND"] },
+    } as unknown as Parameters<BybitConnector["fetchHoldings"]>[0];
+
+    const holdings = await c.fetchHoldings(ctx);
+    expect(holdings.ok).toBe(false);
+    if (!holdings.ok) {
+      expect(holdings.error.kind).toBe("auth_failed");
+      expect(holdings.error.message).toContain("UNIFIED");
+      expect(holdings.error.message).toContain("FUND");
+    }
+
+    const txs = await c.fetchTransactions(ctx);
+    expect(txs.ok).toBe(false);
+    if (!txs.ok) expect(txs.error.kind).toBe("auth_failed");
+  });
+
+  test("mixed per-accountType failures stay upstream_error", async () => {
+    let n = 0;
+    globalThis.fetch = (async () => {
+      n++;
+      const body =
+        n === 1
+          ? { retCode: 33004, retMsg: "Your api key has expired.", result: { list: [] } }
+          : { retCode: 10016, retMsg: "server error", result: { list: [] } };
+      return { ok: true, status: 200, statusText: "OK", json: async () => body } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const c = new BybitConnector();
+    const ctx = {
+      account: { id: "bybit:UNIFIED", connectorId: "bybit", label: "Bybit", createdAt: 0, metadata: {} },
+      credentials: { apiKey: "k", apiSecret: "s", accountType: "UNIFIED", accountTypes: ["FUND"] },
+    } as unknown as Parameters<BybitConnector["fetchHoldings"]>[0];
+
+    const res = await c.fetchHoldings(ctx);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.kind).toBe("upstream_error");
+  });
 });

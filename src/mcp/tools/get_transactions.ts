@@ -126,7 +126,9 @@ export async function executeGetTransactions(
   const sorted = [...aggregate.data].sort((a, b) => b.timestamp - a.timestamp);
 
   // Drain per-connector chain warnings out of metadata side-channel.
-  const warnings: string[] = [];
+  // Orchestrator-level warnings first (e.g. stale-cache fallback), then
+  // connector side-channel warnings below.
+  const warnings: string[] = [...aggregate.warnings];
   for (const t of aggregate.data) {
     const w = t.metadata?.__chainWarnings;
     if (Array.isArray(w)) {

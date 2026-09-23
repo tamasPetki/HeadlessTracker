@@ -70,6 +70,9 @@ export interface GetAllocationsResult {
     asOf: string;
   };
   failures: Array<{ accountId: string; error: string }>;
+  // Present only when non-empty: e.g. an account served from an older cached
+  // snapshot because its live fetch failed transiently.
+  warnings?: string[];
 }
 
 function groupKey(h: Holding, by: string): string {
@@ -141,5 +144,6 @@ export async function executeGetAllocations(
       asOf: new Date().toISOString(),
     },
     failures: aggregate.failures,
+    ...(aggregate.warnings.length > 0 ? { warnings: aggregate.warnings } : {}),
   };
 }

@@ -14,7 +14,7 @@
 import { BybitRestClient } from "./bybit-rest.ts";
 
 import type { Connector, ConnectorContext, ConnectorCredentials } from "./types.ts";
-import type { Holding, Result, Transaction } from "../types.ts";
+import type { ConnectorErrorKind, Holding, Result, Transaction } from "../types.ts";
 import { err, ok } from "../types.ts";
 
 export type BybitAccountType = "UNIFIED" | "CONTRACT" | "SPOT" | "FUND";
@@ -77,6 +77,15 @@ function clientFor(creds: BybitCreds): BybitRestClient {
 // Bybit V5 returns retCode 0 on success, non-zero on logical errors.
 // Map common retCodes to our ConnectorError kinds. Unknown codes → upstream_error.
 // Exported for unit-testability — the SDK call path is hard to mock cleanly.
+// When every accountType failed the SAME way (e.g. an expired key fails UNIFIED
+// and FUND alike with auth_failed), report that kind rather than a generic
+// upstream_error. The orchestrator treats upstream_error as transient (it may
+// serve a recent cached snapshot), so mislabelling a dead key as upstream_error
+// would hide it. Mixed failures stay upstream_error.
+function combinedErrorKind(kinds: ConnectorErrorKind[]): ConnectorErrorKind {
+  return kinds.length > 0 && kinds.every((k) => k === kinds[0]) ? kinds[0]! : "upstream_error";
+}
+
 export function mapBybitError(retCode: number, retMsg: string): { kind: Parameters<typeof err>[0]; message: string } {
   // 10003: api key invalid, 10004: bad sign, 10005: permission denied
   if ([10003, 10004, 10005, 33004, 110001].includes(retCode)) {
@@ -132,6 +141,7 @@ export class BybitConnector implements Connector {
     const now = Date.now();
     const holdings: Holding[] = [];
     const errors: string[] = [];
+    const errorKinds: ConnectorErrorKind[] = [];
 
     // Fan out per accountType. A single API key covers all enabled types,
     // but Bybit's getWalletBalance requires a separate call per type. Run in
@@ -152,6 +162,7 @@ export class BybitConnector implements Connector {
     for (const { accountType, resp, err: thrown } of perType) {
       if (thrown) {
         errors.push(`${accountType}: ${thrown.message}`);
+        errorKinds.push("network_error");
         continue;
       }
       if (!resp || resp.retCode !== 0) {
@@ -160,6 +171,7 @@ export class BybitConnector implements Connector {
         // certain account types enabled (e.g. read-only on UNIFIED but not
         // FUND). Tag with the type so the user can see which one needs perms.
         errors.push(`${accountType} (${kind}): ${message}`);
+        errorKinds.push(kind);
         continue;
       }
       for (const account of resp.result?.list ?? []) {
@@ -192,7 +204,7 @@ export class BybitConnector implements Connector {
     // accountType failed. Otherwise return what we got and surface the
     // per-type errors via metadata on the first holding.
     if (holdings.length === 0 && errors.length > 0) {
-      return err("upstream_error", `All Bybit account types failed: ${errors.join("; ")}`);
+      return err(combinedErrorKind(errorKinds), `All Bybit account types failed: ${errors.join("; ")}`);
     }
     if (errors.length > 0 && holdings.length > 0) {
       const first = holdings[0]!;
@@ -214,6 +226,7 @@ export class BybitConnector implements Connector {
     const types = getAccountTypes(creds);
     const txs: Transaction[] = [];
     const errors: string[] = [];
+    const errorKinds: ConnectorErrorKind[] = [];
 
     // V5 transaction-log: /v5/account/transaction-log — returns trades,
     // settlements, transfers, fees in one stream. Note: FUND wallet
@@ -245,11 +258,13 @@ export class BybitConnector implements Connector {
     for (const { accountType, resp, err: thrown } of perType) {
       if (thrown) {
         errors.push(`${accountType}: ${thrown.message}`);
+        errorKinds.push("network_error");
         continue;
       }
       if (!resp || resp.retCode !== 0) {
         const { kind, message } = mapBybitError(resp?.retCode ?? -1, resp?.retMsg ?? "no response");
         errors.push(`${accountType} (${kind}): ${message}`);
+        errorKinds.push(kind);
         continue;
       }
       for (const item of resp.result?.list ?? []) {
@@ -285,7 +300,7 @@ export class BybitConnector implements Connector {
     }
 
     if (txs.length === 0 && errors.length > 0) {
-      return err("upstream_error", `All Bybit account types failed: ${errors.join("; ")}`);
+      return err(combinedErrorKind(errorKinds), `All Bybit account types failed: ${errors.join("; ")}`);
     }
     return ok(txs);
   }

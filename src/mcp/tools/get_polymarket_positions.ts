@@ -112,6 +112,9 @@ export interface GetPolymarketPositionsResult {
     asOf: string;
   };
   failures: Array<{ accountId: string; error: string }>;
+  // Present only when non-empty: e.g. an account served from an older cached
+  // snapshot because its live fetch failed transiently.
+  warnings?: string[];
 }
 
 function toView(h: Holding): PolymarketPositionView {
@@ -193,7 +196,7 @@ export async function executeGetPolymarketPositions(
   // Default: group by event.
   const groupByEvent = args.group_by_event !== false;
   if (!groupByEvent) {
-    return { positions, meta, failures: aggregate.failures };
+    return { positions, meta, failures: aggregate.failures, ...(aggregate.warnings.length > 0 ? { warnings: aggregate.warnings } : {}) };
   }
 
   const eventMap = new Map<string, EventGroupView>();
@@ -222,5 +225,6 @@ export async function executeGetPolymarketPositions(
     events: Array.from(eventMap.values()).sort((a, b) => b.totalCurrentValue - a.totalCurrentValue),
     meta,
     failures: aggregate.failures,
+    ...(aggregate.warnings.length > 0 ? { warnings: aggregate.warnings } : {}),
   };
 }

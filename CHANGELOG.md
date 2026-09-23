@@ -2,6 +2,18 @@
 
 All notable changes to headless-tracker. Versions follow [SemVer](https://semver.org/).
 
+## v1.0.18 — 2026-09-23
+
+Stops the tracker from silently serving months-old balances when an account's credentials stop working.
+
+### Fixed
+
+- **Expired API keys were hidden behind stale cache, indefinitely.** When a live fetch failed, the orchestrator fell back to the last cached snapshot on *any* error kind and at *any* age, and returned it as a normal success: `failures: []`, `warnings: []`. A Bybit key that expired (retCode 33004) in June therefore kept "working" with June balances until someone force-refreshed in September. Now:
+  - Only transient errors (`rate_limited`, `network_error`, `network_timeout`, `upstream_error`) may fall back to cache. `auth_failed`, `schema_mismatch`, `not_found` and `unknown` always surface as failures.
+  - The fallback snapshot must be younger than 24h (`HEADLESS_TRACKER_MAX_STALE_MS` to override). Older snapshots surface the real error instead.
+  - Every fallback is now reported in `warnings` with the failure reason and the snapshot's age, e.g. `bybit:UNIFIED: live fetch failed (rate_limited: ...); showing cached data from 2026-09-23T14:00:00.000Z (12m old).` `get_holdings` and `get_transactions` merge it into their existing `warnings`; `get_allocations`, `get_pnl` and `get_polymarket_positions` gain an optional `warnings` field (present only when non-empty).
+- **Bybit reported an expired key as `upstream_error`.** When every configured accountType failed, the connector always returned `upstream_error` ("All Bybit account types failed"), which the fallback treated as transient. It now returns the shared kind when all accountTypes failed the same way (so an expired key is `auth_failed`) and keeps `upstream_error` only for mixed failures.
+
 ## v1.0.17 — 2026-06-18
 
 Fixes Hyperliquid P&L. Found by dogfooding v1.0.16 end-to-end through the actual tools (not just the connector in isolation).

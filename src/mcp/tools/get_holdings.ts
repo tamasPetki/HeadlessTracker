@@ -137,7 +137,9 @@ export async function executeGetHoldings(
   // the Connector interface). The orchestrator has full visibility into all the
   // raw Holdings returned (not just filtered ones), so we read warnings from
   // aggregate.data, not filtered.
-  const warnings: string[] = [];
+  // Orchestrator-level warnings first (e.g. stale-cache fallback), then
+  // connector side-channel warnings below.
+  const warnings: string[] = [...aggregate.warnings];
   for (const h of aggregate.data) {
     const w = h.metadata?.__chainWarnings;
     if (Array.isArray(w)) {

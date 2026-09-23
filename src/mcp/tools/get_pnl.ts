@@ -177,6 +177,9 @@ export interface GetPnlResult {
   };
   byAccount: AccountPnl[];
   failures: Array<{ accountId: string; error: string }>;
+  // Present only when non-empty: e.g. an account served from an older cached
+  // snapshot because its live fetch failed transiently.
+  warnings?: string[];
   timeframeRequested: string | null;
   timeframeNote: string;
   // Echoes back the cost-basis method actually used. null when include_history=false.
@@ -312,9 +315,11 @@ export async function executeGetPnl(
   // sales (e.g. on-chain ERC-20 transfers without price) propagate as
   // `unknownSalesCount`, NOT inflated into knownRealized — that's the whole
   // point of the "honest cost basis" framing.
+  const pnlWarnings: string[] = [...aggregate.warnings];
   const method: CostBasisMethod = args.method ?? "fifo";
   if (args.include_history) {
     const txAggregate = await orchestrator.getTransactions(accountIds, undefined);
+    pnlWarnings.push(...txAggregate.warnings);
     const byAccountTx = new Map<string, Transaction[]>();
     for (const t of txAggregate.data) {
       const arr = byAccountTx.get(t.accountId) ?? [];
@@ -497,6 +502,7 @@ export async function executeGetPnl(
     },
     byAccount,
     failures: aggregate.failures,
+    ...(pnlWarnings.length > 0 ? { warnings: pnlWarnings } : {}),
     timeframeRequested: args.timeframe ?? null,
     timeframeNote,
     costBasisMethod: args.include_history ? method : null,

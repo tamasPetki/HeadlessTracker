@@ -15,7 +15,15 @@ import { PolymarketConnector } from "../connectors/polymarket.ts";
 import { SolanaConnector } from "../connectors/solana.ts";
 import type { Connector, ConnectorContext } from "../connectors/types.ts";
 import { defaultVault, type Vault } from "../vault.ts";
-import type { Account, ConnectorId, Holding, Result, Transaction } from "../types.ts";
+import type {
+  Account,
+  ConnectorError,
+  ConnectorErrorKind,
+  ConnectorId,
+  Holding,
+  Result,
+  Transaction,
+} from "../types.ts";
 import { err, ok } from "../types.ts";
 import { captureException, captureMessage } from "../observability/sentry.ts";
 
@@ -47,6 +55,31 @@ const DEFAULT_REQUEST_TIMEOUT_MS =
 // much of the request deadline.
 const DEFAULT_RETRY_BACKOFF_MS = 250;
 
+// Stale-cache fallback policy. When a live fetch fails we MAY serve the last
+// cached snapshot instead of nothing — but only when the failure is plausibly
+// transient (the next call will likely succeed) and the snapshot is recent
+// enough to still be meaningful. Before this, ANY error (including an expired
+// API key) silently served cache of ANY age as ok(), so a Bybit key that died
+// in June kept "working" with June balances until September, with empty
+// failures[] and warnings[]. Permanent errors (auth_failed, schema_mismatch,
+// not_found, ...) now always surface as failures.
+const STALE_FALLBACK_KINDS: ReadonlySet<ConnectorErrorKind> = new Set([
+  "rate_limited",
+  "network_error",
+  "network_timeout",
+  "upstream_error",
+]);
+const DEFAULT_MAX_STALE_MS =
+  Number(process.env.HEADLESS_TRACKER_MAX_STALE_MS) || 24 * 60 * 60 * 1000;
+
+function formatAge(ms: number): string {
+  const min = Math.round(ms / 60_000);
+  if (min < 60) return `${min}m`;
+  const h = Math.round(min / 60);
+  if (h < 48) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+}
+
 // A delay that resolves early if the signal aborts, so a retry backoff never
 // outlives a cancelled or timed-out request.
 function delayAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -77,6 +110,17 @@ export interface OrchestratorOptions {
   // Backoff before the single transient-error retry. Defaults to
   // DEFAULT_RETRY_BACKOFF_MS. Exposed so tests can set 0 for speed.
   retryBackoffMs?: number;
+  // Oldest cached snapshot (ms) the stale fallback may serve on a transient
+  // failure. Defaults to DEFAULT_MAX_STALE_MS (24h, env-overridable).
+  maxStaleMs?: number;
+}
+
+// Per-account fetch outcome. `staleFallback` is set when the live fetch failed
+// transiently and we served an older cached snapshot instead — the aggregator
+// turns it into a user-visible warning so the fallback is never silent.
+interface AccountFetch<T> {
+  result: Result<T[]>;
+  staleFallback?: { storedAt: number; error: ConnectorError };
 }
 
 interface FetchOptions {
@@ -89,6 +133,9 @@ interface FetchOptions {
 export interface AggregateResult<T> {
   data: T[];
   failures: Array<{ accountId: string; error: string }>;
+  // Non-fatal issues the caller should show the user — currently: an account
+  // whose data came from an older cached snapshot because the live fetch failed.
+  warnings: string[];
 }
 
 export class Orchestrator {
@@ -100,8 +147,10 @@ export class Orchestrator {
   private inFlight: Map<string, Promise<unknown>> = new Map();
   private requestTimeoutMs: number;
   private retryBackoffMs: number;
+  private maxStaleMs: number;
 
   constructor(opts: OrchestratorOptions = {}) {
+    this.maxStaleMs = opts.maxStaleMs ?? DEFAULT_MAX_STALE_MS;
     this.accountStore = opts.accountStore ?? defaultAccountStore();
     this.vault = opts.vault ?? defaultVault();
     this.cache = opts.cache ?? defaultCache();
@@ -188,26 +237,35 @@ export class Orchestrator {
     fetcher: (ctx: ConnectorContext, conn: Connector) => Promise<Result<T[]>>
   ): Promise<AggregateResult<T>> {
     if (accounts.length === 0) {
-      return { data: [], failures: [] };
+      return { data: [], failures: [], warnings: [] };
     }
 
     const perAccount = await Promise.all(
       accounts.map(async (account) => {
-        const result = await this.fetchForAccount(account, kind, opts, fetcher);
-        return { account, result };
+        const outcome = await this.fetchForAccount(account, kind, opts, fetcher);
+        return { account, outcome };
       })
     );
 
     const data: T[] = [];
     const failures: AggregateResult<T>["failures"] = [];
-    for (const { account, result } of perAccount) {
+    const warnings: string[] = [];
+    for (const { account, outcome } of perAccount) {
+      const { result, staleFallback } = outcome;
       if (!result.ok) {
         failures.push({ accountId: account.id, error: `${result.error.kind}: ${result.error.message}` });
         continue;
       }
+      if (staleFallback) {
+        const age = formatAge(Date.now() - staleFallback.storedAt);
+        warnings.push(
+          `${account.id}: live fetch failed (${staleFallback.error.kind}: ${staleFallback.error.message}); ` +
+            `showing cached data from ${new Date(staleFallback.storedAt).toISOString()} (${age} old).`
+        );
+      }
       data.push(...result.value);
     }
-    return { data, failures };
+    return { data, failures, warnings };
   }
 
   private async fetchForAccount<T>(
@@ -215,7 +273,7 @@ export class Orchestrator {
     kind: string,
     opts: FetchOptions,
     fetcher: (ctx: ConnectorContext, conn: Connector) => Promise<Result<T[]>>
-  ): Promise<Result<T[]>> {
+  ): Promise<AccountFetch<T>> {
     const cacheKey = `${account.id}:${kind}`;
     const connector = this.getConnector(account.connectorId);
 
@@ -223,23 +281,23 @@ export class Orchestrator {
     if (!opts.force) {
       const cached = this.cache.get<T[]>(account.connectorId, cacheKey);
       if (cached && !cached.stale) {
-        return ok(cached.value);
+        return { result: ok(cached.value) };
       }
     }
 
     // In-flight dedup: if another caller is already fetching this key, await theirs.
     const existing = this.inFlight.get(cacheKey);
     if (existing) {
-      return existing as Promise<Result<T[]>>;
+      return existing as Promise<AccountFetch<T>>;
     }
 
-    const promise = (async (): Promise<Result<T[]>> => {
+    const promise = (async (): Promise<AccountFetch<T>> => {
       try {
         const credsResult = await this.vault.get(
           account.connectorId,
           this.accountIdentifier(account)
         );
-        if (!credsResult.ok) return credsResult;
+        if (!credsResult.ok) return { result: credsResult };
 
         // Merge account.metadata.customTokens into the credentials so the
         // connector sees them via creds.customTokens (its existing interface)
@@ -319,14 +377,23 @@ export class Orchestrator {
               operation: kind.split(":")[0],
             });
           }
-          // On rate_limited / network failure, fall back to stale cache if we have it.
-          const cached = this.cache.get<T[]>(account.connectorId, cacheKey);
-          if (cached) {
-            return ok(cached.value);
+          // Transient failure (rate limit, network, 5xx) + a recent-enough
+          // snapshot → serve the snapshot, flagged so the aggregator warns.
+          // Anything else (auth_failed, schema_mismatch, ...) or a snapshot
+          // older than maxStaleMs → surface the real error. See
+          // STALE_FALLBACK_KINDS for why this is not "any error, any age".
+          if (STALE_FALLBACK_KINDS.has(fetchResult.error.kind)) {
+            const cached = this.cache.get<T[]>(account.connectorId, cacheKey);
+            if (cached && Date.now() - cached.storedAt <= this.maxStaleMs) {
+              return {
+                result: ok(cached.value),
+                staleFallback: { storedAt: cached.storedAt, error: fetchResult.error },
+              };
+            }
           }
         }
 
-        return fetchResult;
+        return { result: fetchResult };
       } catch (e) {
         // A connector THREW (an unexpected bug, not a handled err()). Before, this
         // rejected the whole Promise.all and took down every account's fetch at
@@ -336,10 +403,12 @@ export class Orchestrator {
           connector: account.connectorId,
           operation: kind.split(":")[0],
         });
-        return err(
-          "unknown",
-          `${account.connectorId} ${kind.split(":")[0]} failed unexpectedly: ${(e as Error).message}`
-        );
+        return {
+          result: err(
+            "unknown",
+            `${account.connectorId} ${kind.split(":")[0]} failed unexpectedly: ${(e as Error).message}`
+          ),
+        };
       } finally {
         this.inFlight.delete(cacheKey);
       }
