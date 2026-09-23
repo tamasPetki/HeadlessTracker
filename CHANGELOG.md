@@ -2,6 +2,16 @@
 
 All notable changes to headless-tracker. Versions follow [SemVer](https://semver.org/).
 
+## v1.0.19 — 2026-09-23
+
+Bybit FUND wallet balances are finally visible on Unified Trading Accounts.
+
+### Fixed
+
+- **FUND wallet was invisible on Unified Trading Accounts.** The connector fetched every accountType through `/v5/account/wallet-balance`, which on a UTA only accepts `UNIFIED` and rejects everything else with retCode 10001 ("accountType only support UNIFIED"). So opting into FUND tracked nothing and produced a warning. FUND now comes from `/v5/asset/transfer/query-account-coins-balance`, and since that endpoint returns quantities only, each coin is priced from Bybit's public spot tickers (`COINUSDT`, USDT = $1). If the ticker call fails, quantities are still returned without a USD value, plus a warning. In the account this was found on, $7.7k of funding-wallet balances had been missing from every total.
+- **UTA noise for CONTRACT/SPOT.** When `UNIFIED` is also being queried, a 10001 "only support UNIFIED" answer for CONTRACT or SPOT is skipped silently: their balances already live inside UNIFIED. Without UNIFIED in the set, the error still surfaces.
+- `validateCredentials` with FUND as the primary accountType now validates against the asset endpoint instead of the wallet-balance call that always rejects it.
+
 ## v1.0.18 — 2026-09-23
 
 Stops the tracker from silently serving months-old balances when an account's credentials stop working.

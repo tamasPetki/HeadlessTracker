@@ -74,9 +74,6 @@ function clientFor(creds: BybitCreds): BybitRestClient {
   });
 }
 
-// Bybit V5 returns retCode 0 on success, non-zero on logical errors.
-// Map common retCodes to our ConnectorError kinds. Unknown codes → upstream_error.
-// Exported for unit-testability — the SDK call path is hard to mock cleanly.
 // When every accountType failed the SAME way (e.g. an expired key fails UNIFIED
 // and FUND alike with auth_failed), report that kind rather than a generic
 // upstream_error. The orchestrator treats upstream_error as transient (it may
@@ -86,6 +83,17 @@ function combinedErrorKind(kinds: ConnectorErrorKind[]): ConnectorErrorKind {
   return kinds.length > 0 && kinds.every((k) => k === kinds[0]) ? kinds[0]! : "upstream_error";
 }
 
+// On a Unified Trading Account, wallet-balance only accepts UNIFIED; CONTRACT
+// and SPOT balances live inside UNIFIED already. Bybit answers those types with
+// retCode 10001 "accountType only support UNIFIED" — not a failure worth
+// surfacing when UNIFIED itself is being queried.
+function isUtaOnlyUnifiedError(retCode: number, retMsg: string): boolean {
+  return retCode === 10001 && /only support UNIFIED/i.test(retMsg);
+}
+
+// Bybit V5 returns retCode 0 on success, non-zero on logical errors.
+// Map common retCodes to our ConnectorError kinds. Unknown codes → upstream_error.
+// Exported for unit-testability — the SDK call path is hard to mock cleanly.
 export function mapBybitError(retCode: number, retMsg: string): { kind: Parameters<typeof err>[0]; message: string } {
   // 10003: api key invalid, 10004: bad sign, 10005: permission denied
   if ([10003, 10004, 10005, 33004, 110001].includes(retCode)) {
@@ -119,7 +127,10 @@ export class BybitConnector implements Connector {
     }
     const client = clientFor(creds);
     try {
-      const resp = await client.getWalletBalance({ accountType: creds.accountType });
+      const resp =
+        creds.accountType === "FUND"
+          ? await client.getAccountCoinsBalance({ accountType: "FUND" }, signal)
+          : await client.getWalletBalance({ accountType: creds.accountType }, signal);
       if (signal?.aborted) return err("network_timeout", "Aborted by caller");
       if (resp.retCode !== 0) {
         const { kind, message } = mapBybitError(resp.retCode, resp.retMsg);
@@ -147,8 +158,13 @@ export class BybitConnector implements Connector {
     // but Bybit's getWalletBalance requires a separate call per type. Run in
     // parallel — Bybit V5's per-key rate limit (10 req/sec for /v5/account/*)
     // easily handles 4 simultaneous calls.
+    // FUND is not served by wallet-balance on UTA accounts — it has its own
+    // endpoint (and no usdValue). Start it alongside the wallet-balance calls.
+    const fundPromise = types.includes("FUND") ? this.fetchFundHoldings(client, ctx, now) : null;
+    const walletTypes = types.filter((t) => t !== "FUND");
+
     const perType = await Promise.all(
-      types.map(async (accountType) => {
+      walletTypes.map(async (accountType) => {
         try {
           const resp = await client.getWalletBalance({ accountType }, ctx.signal);
           return { accountType, resp, err: null as Error | null };
@@ -166,6 +182,14 @@ export class BybitConnector implements Connector {
         continue;
       }
       if (!resp || resp.retCode !== 0) {
+        if (
+          resp &&
+          accountType !== "UNIFIED" &&
+          walletTypes.includes("UNIFIED") &&
+          isUtaOnlyUnifiedError(resp.retCode, resp.retMsg)
+        ) {
+          continue; // UTA: this type's balance is already inside UNIFIED
+        }
         const { kind, message } = mapBybitError(resp?.retCode ?? -1, resp?.retMsg ?? "no response");
         // Per-type permission errors are common when the API key only has
         // certain account types enabled (e.g. read-only on UNIFIED but not
@@ -200,6 +224,17 @@ export class BybitConnector implements Connector {
       }
     }
 
+    if (fundPromise) {
+      const fund = await fundPromise;
+      if (fund.ok) {
+        holdings.push(...fund.value.holdings);
+        errors.push(...fund.value.warnings);
+      } else {
+        errors.push(`FUND (${fund.error.kind}): ${fund.error.message}`);
+        errorKinds.push(fund.error.kind);
+      }
+    }
+
     // Partial-success policy mirrors MetaMask: hard error only when EVERY
     // accountType failed. Otherwise return what we got and surface the
     // per-type errors via metadata on the first holding.
@@ -212,6 +247,61 @@ export class BybitConnector implements Connector {
     }
 
     return ok(holdings);
+  }
+
+  // FUND wallet via /v5/asset/transfer/query-account-coins-balance. The endpoint
+  // returns quantities only, so each coin is priced from Bybit's public spot
+  // tickers (COINUSDT, USDT = $1). Pricing is best-effort: if the ticker call
+  // fails, quantities are still returned (value undefined) plus a warning.
+  private async fetchFundHoldings(
+    client: BybitRestClient,
+    ctx: ConnectorContext,
+    now: number
+  ): Promise<Result<{ holdings: Holding[]; warnings: string[] }>> {
+    let resp;
+    try {
+      resp = await client.getAccountCoinsBalance({ accountType: "FUND" }, ctx.signal);
+    } catch (e) {
+      return err("network_error", (e as Error).message, { cause: e });
+    }
+    if (resp.retCode !== 0) {
+      const { kind, message } = mapBybitError(resp.retCode, resp.retMsg);
+      return err(kind, message);
+    }
+
+    const coins = (resp.result?.balance ?? [])
+      .map((b) => ({ coin: b.coin, qty: parseFloat(b.walletBalance ?? "0"), transferBalance: b.transferBalance }))
+      .filter((c) => c.qty > 0);
+    if (coins.length === 0) return ok({ holdings: [], warnings: [] });
+
+    const warnings: string[] = [];
+    const prices = new Map<string, number>([["USDT", 1]]);
+    try {
+      const tickers = await client.getSpotTickers(ctx.signal);
+      for (const t of tickers.result?.list ?? []) {
+        if (!t.symbol.endsWith("USDT")) continue;
+        const px = parseFloat(t.lastPrice ?? "");
+        if (Number.isFinite(px) && px > 0) prices.set(t.symbol.slice(0, -4), px);
+      }
+    } catch (e) {
+      warnings.push(`FUND: price lookup failed (${(e as Error).message}); balances shown without USD value`);
+    }
+
+    const holdings: Holding[] = coins.map(({ coin, qty, transferBalance }) => {
+      const px = prices.get(coin);
+      return {
+        accountId: ctx.account.id,
+        symbol: coin,
+        assetClass: "crypto",
+        quantity: qty,
+        currentPrice: px,
+        value: px !== undefined ? qty * px : undefined,
+        valueCurrency: "USD",
+        metadata: { accountType: "FUND", transferBalance },
+        fetchedAt: now,
+      };
+    });
+    return ok({ holdings, warnings });
   }
 
   async fetchTransactions(

@@ -225,6 +225,7 @@ async function setupBybit(): Promise<void> {
   console.log("  - UNIFIED = main trading wallet (spot + derivatives unified, post-2023)");
   console.log("  - FUND = funding wallet (deposits, transfers, p2p settlements)");
   console.log("Same API key covers all of them. We can fan out to track multiple at once.");
+  console.log("Unified Trading Account (most accounts since 2023)? Track FUND; CONTRACT/SPOT are already inside UNIFIED.");
   const others = VALID.filter((t) => t !== accountType);
   const extras: Bt[] = [];
   for (const t of others) {

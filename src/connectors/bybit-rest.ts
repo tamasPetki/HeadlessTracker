@@ -58,6 +58,27 @@ export interface BybitTransactionLogResult {
   }>;
 }
 
+// /v5/asset/transfer/query-account-coins-balance — the only V5 endpoint that
+// reports the FUND (funding) wallet. On Unified Trading Accounts,
+// /v5/account/wallet-balance rejects every accountType except UNIFIED
+// (retCode 10001 "accountType only support UNIFIED"), FUND included.
+export interface BybitAccountCoinsBalanceResult {
+  accountType?: string;
+  balance: Array<{
+    coin: string;
+    walletBalance?: string;
+    transferBalance?: string;
+    bonus?: string;
+  }>;
+}
+
+// /v5/market/tickers?category=spot — public, unauthenticated. Used to price
+// FUND balances, which (unlike wallet-balance) come without a usdValue.
+export interface BybitTickersResult {
+  category?: string;
+  list: Array<{ symbol: string; lastPrice?: string }>;
+}
+
 export interface BybitRestOptions {
   key: string;
   secret: string;
@@ -145,6 +166,26 @@ export class BybitRestClient {
     signal?: AbortSignal
   ): Promise<BybitV5Response<BybitWalletBalanceResult>> {
     return this.signedGet("/v5/account/wallet-balance", { accountType: params.accountType }, signal);
+  }
+
+  getAccountCoinsBalance(
+    params: { accountType: string },
+    signal?: AbortSignal
+  ): Promise<BybitV5Response<BybitAccountCoinsBalanceResult>> {
+    return this.signedGet(
+      "/v5/asset/transfer/query-account-coins-balance",
+      { accountType: params.accountType },
+      signal
+    );
+  }
+
+  // Public market data — no signature needed. Throws on a non-2xx response.
+  async getSpotTickers(signal?: AbortSignal): Promise<BybitV5Response<BybitTickersResult>> {
+    const resp = await fetch(`${this.base}/v5/market/tickers?category=spot`, { method: "GET", signal });
+    if (!resp.ok) {
+      throw new Error(`Bybit HTTP ${resp.status} ${resp.statusText || ""}`.trim());
+    }
+    return (await resp.json()) as BybitV5Response<BybitTickersResult>;
   }
 
   getTransactionLog(

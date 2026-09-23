@@ -191,3 +191,143 @@ describe("BybitConnector end-to-end parse via mocked fetch", () => {
     if (!res.ok) expect(res.error.kind).toBe("upstream_error");
   });
 });
+
+// ── FUND wallet + Unified Trading Account behaviour ──────────────────────────
+// On a UTA, wallet-balance rejects everything but UNIFIED (retCode 10001), so
+// FUND balances were invisible and CONTRACT/SPOT produced noise warnings.
+
+type Route = (url: string) => { status?: number; body: unknown };
+
+function routeFetch(route: Route): string[] {
+  const urls: string[] = [];
+  globalThis.fetch = (async (url: unknown) => {
+    const u = String(url);
+    urls.push(u);
+    const { status = 200, body } = route(u);
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: status === 200 ? "OK" : "ERR",
+      json: async () => body,
+    } as unknown as Response;
+  }) as unknown as typeof fetch;
+  return urls;
+}
+
+const UTA_ONLY = { retCode: 10001, retMsg: "accountType only support UNIFIED.", result: {} };
+const UNIFIED_OK = {
+  retCode: 0,
+  retMsg: "OK",
+  result: { list: [{ accountType: "UNIFIED", coin: [{ coin: "ETH", walletBalance: "1", usdValue: "2500" }] }] },
+};
+const FUND_OK = {
+  retCode: 0,
+  retMsg: "OK",
+  result: {
+    accountType: "FUND",
+    balance: [
+      { coin: "BTC", walletBalance: "0.5", transferBalance: "0.5" },
+      { coin: "USDT", walletBalance: "100", transferBalance: "100" },
+      { coin: "ZERO", walletBalance: "0" },
+    ],
+  },
+};
+const TICKERS_OK = {
+  retCode: 0,
+  retMsg: "OK",
+  result: { category: "spot", list: [{ symbol: "BTCUSDT", lastPrice: "80000" }, { symbol: "ETHBTC", lastPrice: "0.03" }] },
+};
+
+function utaCtx(): Parameters<BybitConnector["fetchHoldings"]>[0] {
+  return {
+    account: { id: "bybit:UNIFIED", connectorId: "bybit", label: "Bybit", createdAt: 0, metadata: {} },
+    credentials: { apiKey: "k", apiSecret: "s", accountType: "UNIFIED", accountTypes: ["CONTRACT", "SPOT", "FUND"] },
+  } as unknown as Parameters<BybitConnector["fetchHoldings"]>[0];
+}
+
+describe("BybitConnector on a Unified Trading Account", () => {
+  test("FUND comes from query-account-coins-balance, priced via spot tickers; CONTRACT/SPOT skipped silently", async () => {
+    const urls = routeFetch((u) => {
+      if (u.includes("/v5/asset/transfer/query-account-coins-balance")) return { body: FUND_OK };
+      if (u.includes("/v5/market/tickers")) return { body: TICKERS_OK };
+      if (u.includes("accountType=UNIFIED")) return { body: UNIFIED_OK };
+      return { body: UTA_ONLY }; // CONTRACT / SPOT via wallet-balance
+    });
+
+    const res = await new BybitConnector().fetchHoldings(utaCtx());
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    // FUND never goes through wallet-balance.
+    expect(urls.some((u) => u.includes("wallet-balance") && u.includes("accountType=FUND"))).toBe(false);
+
+    const bySym = Object.fromEntries(res.value.map((h) => [`${h.metadata?.accountType}:${h.symbol}`, h]));
+    expect(bySym["UNIFIED:ETH"]!.value).toBe(2500);
+    expect(bySym["FUND:BTC"]!.quantity).toBe(0.5);
+    expect(bySym["FUND:BTC"]!.currentPrice).toBe(80000);
+    expect(bySym["FUND:BTC"]!.value).toBe(40000);
+    expect(bySym["FUND:USDT"]!.value).toBe(100);
+    expect(bySym["FUND:ZERO"]).toBeUndefined();
+
+    // No UTA noise: nothing stashed as a per-type warning.
+    expect(res.value.every((h) => h.metadata?.__chainWarnings === undefined)).toBe(true);
+  });
+
+  test("ticker failure still returns FUND quantities, without value, plus a warning", async () => {
+    routeFetch((u) => {
+      if (u.includes("/v5/asset/transfer/query-account-coins-balance")) return { body: FUND_OK };
+      if (u.includes("/v5/market/tickers")) return { status: 503, body: {} };
+      if (u.includes("accountType=UNIFIED")) return { body: UNIFIED_OK };
+      return { body: UTA_ONLY };
+    });
+
+    const res = await new BybitConnector().fetchHoldings(utaCtx());
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const btc = res.value.find((h) => h.symbol === "BTC" && h.metadata?.accountType === "FUND")!;
+    expect(btc.quantity).toBe(0.5);
+    expect(btc.value).toBeUndefined();
+    const usdt = res.value.find((h) => h.symbol === "USDT" && h.metadata?.accountType === "FUND")!;
+    expect(usdt.value).toBe(100); // USDT is pegged at $1 without a ticker
+    const warnings = res.value.flatMap((h) => (h.metadata?.__chainWarnings as string[] | undefined) ?? []);
+    expect(warnings.some((w) => w.includes("FUND: price lookup failed"))).toBe(true);
+  });
+
+  test("FUND permission error surfaces as a warning while UNIFIED data still returns", async () => {
+    routeFetch((u) => {
+      if (u.includes("/v5/asset/transfer/query-account-coins-balance")) {
+        return { body: { retCode: 10005, retMsg: "Permission denied", result: {} } };
+      }
+      if (u.includes("accountType=UNIFIED")) return { body: UNIFIED_OK };
+      return { body: UTA_ONLY };
+    });
+
+    const res = await new BybitConnector().fetchHoldings(utaCtx());
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value.map((h) => h.symbol)).toEqual(["ETH"]);
+    const warnings = res.value.flatMap((h) => (h.metadata?.__chainWarnings as string[] | undefined) ?? []);
+    expect(warnings).toEqual([expect.stringContaining("FUND (auth_failed)")]);
+  });
+
+  test("CONTRACT's 10001 is NOT skipped when UNIFIED isn't being queried", async () => {
+    routeFetch(() => ({ body: UTA_ONLY }));
+    const ctx = {
+      account: { id: "bybit:CONTRACT", connectorId: "bybit", label: "Bybit", createdAt: 0, metadata: {} },
+      credentials: { apiKey: "k", apiSecret: "s", accountType: "CONTRACT" },
+    } as unknown as Parameters<BybitConnector["fetchHoldings"]>[0];
+    const res = await new BybitConnector().fetchHoldings(ctx);
+    expect(res.ok).toBe(false);
+  });
+
+  test("validateCredentials with FUND as primary type uses the asset endpoint", async () => {
+    const urls = routeFetch(() => ({ body: FUND_OK }));
+    const res = await new BybitConnector().validateCredentials({
+      apiKey: "k",
+      apiSecret: "s",
+      accountType: "FUND",
+    });
+    expect(res.ok).toBe(true);
+    expect(urls[0]).toContain("/v5/asset/transfer/query-account-coins-balance");
+  });
+});
